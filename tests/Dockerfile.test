@@ -1,0 +1,31 @@
+FROM debian:trixie
+
+# Install PiShrink runtime dependencies and test dependencies for Tiers 1, 2, and 3
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      parted \
+      gzip \
+      pigz \
+      xz-utils \
+      unzip \
+      udev \
+      e2fsprogs \
+      curl \
+      ca-certificates \
+      dosfstools \
+      fdisk \
+      util-linux \
+      kmod \
+      file \
+      qemu-system-arm \
+      cpio \
+      zstd \
+      dpkg \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LANG=C.UTF-8
+ENV TERM=xterm-256color
+
+WORKDIR /repo
+
+CMD ["/repo/tests/run-tests.sh", "--fast"]

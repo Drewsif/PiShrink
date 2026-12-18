@@ -1,0 +1,301 @@
+name: PiShrink Tests
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  schedule:
+    # Weekly on Sundays at 04:00 UTC: full multi-distro arm64 integration + QEMU boot matrix
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: 'Real-world arm64 distro to test (all or a specific distro)'
+        type: choice
+        default: all
+        options:
+          - all
+          - pios
+          - ubuntu
+          - dietpi
+          - armbian
+          - void
+      run_qemu_boot:
+        description: 'Run Tier 3 QEMU arm64 live boot and auto-expand test'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-tier1:
+    name: Lint & Tier 1 (Synthetic)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            parted \
+            e2fsprogs \
+            dosfstools \
+            fdisk \
+            util-linux \
+            kmod \
+            file \
+            gzip \
+            pigz \
+            xz-utils \
+            unzip \
+            udev \
+            curl \
+            ca-certificates
+
+      - name: Run Tier 1 synthetic tests
+        run: sudo env PISHRINK_TEST_TMPDIR=/tmp ./tests/run-tests.sh --fast
+
+  docker-smoke:
+    name: Production Docker Smoke Test
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install image verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            parted \
+            e2fsprogs \
+            dosfstools \
+            fdisk \
+            util-linux
+
+      - name: Build production Docker image
+        run: docker build -t pishrink .
+
+      - name: Smoke test production Docker image
+        run: |
+          set -euo pipefail
+
+          WORKDIR="$(mktemp -d /tmp/pishrink-docker-smoke.XXXXXX)"
+          IMG="$WORKDIR/smoke.img"
+          MNT="$WORKDIR/mnt"
+          LOOP_P1=""
+          LOOP_P2=""
+
+          cleanup() {
+            if [ -n "$MNT" ] && mountpoint -q "$MNT" 2>/dev/null; then
+              sudo umount "$MNT" || true
+            fi
+            if [ -n "$LOOP_P1" ] && sudo losetup "$LOOP_P1" >/dev/null 2>&1; then
+              sudo losetup -d "$LOOP_P1" || true
+            fi
+            if [ -n "$LOOP_P2" ] && sudo losetup "$LOOP_P2" >/dev/null 2>&1; then
+              sudo losetup -d "$LOOP_P2" || true
+            fi
+            sudo rm -rf "$WORKDIR"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$MNT"
+
+          # Create a 96 MiB synthetic MBR image (FAT32 boot + ext4 rootfs with systemd)
+          truncate -s 96M "$IMG"
+          parted -s "$IMG" \
+            mklabel msdos \
+            mkpart primary fat32 1MiB 17MiB \
+            mkpart primary ext4 17MiB 100%
+
+          PARTED_OUT="$(parted -ms "$IMG" unit B print)"
+          P1_LINE="$(echo "$PARTED_OUT" | awk -F: '$1 == "1" { print }')"
+          P2_LINE="$(echo "$PARTED_OUT" | awk -F: '$1 == "2" { print }')"
+          P1_START="$(echo "$P1_LINE" | cut -d: -f2 | tr -d 'B')"
+          P1_SIZE="$(echo "$P1_LINE" | cut -d: -f4 | tr -d 'B')"
+          P2_START="$(echo "$P2_LINE" | cut -d: -f2 | tr -d 'B')"
+          P2_SIZE="$(echo "$P2_LINE" | cut -d: -f4 | tr -d 'B')"
+
+          LOOP_P1="$(sudo losetup -f --show -o "$P1_START" --sizelimit "$P1_SIZE" "$IMG")"
+          sudo mkfs.vfat "$LOOP_P1" >/dev/null
+          sudo losetup -d "$LOOP_P1"
+          LOOP_P1=""
+
+          LOOP_P2="$(sudo losetup -f --show -o "$P2_START" --sizelimit "$P2_SIZE" "$IMG")"
+          sudo mkfs.ext4 -q "$LOOP_P2"
+          sudo mount "$LOOP_P2" "$MNT"
+          sudo mkdir -p "$MNT/etc/systemd/system" "$MNT/usr/lib/systemd"
+          printf '#!/bin/sh\nexit 0\n' | sudo tee "$MNT/usr/lib/systemd/systemd" >/dev/null
+          sudo chmod 755 "$MNT/usr/lib/systemd/systemd"
+          printf 'pishrink-docker-smoke-sentinel\n' | sudo tee "$MNT/etc/smoke-sentinel" >/dev/null
+          EXPECTED_SHA="$(sha256sum "$MNT/etc/smoke-sentinel" | awk '{print $1}')"
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP_P2"
+          LOOP_P2=""
+
+          ORIG_SIZE="$(stat -c %s "$IMG")"
+          echo "Original image size: $ORIG_SIZE bytes"
+
+          # Run built production image matching documented --privileged -v ...:/workdir usage
+          docker run --rm --privileged -v "$WORKDIR:/workdir" pishrink -n smoke.img
+
+          SHRUNK_SIZE="$(stat -c %s "$IMG")"
+          echo "Shrunk image size: $SHRUNK_SIZE bytes"
+
+          if (( SHRUNK_SIZE >= ORIG_SIZE - 30 * 1024 * 1024 )); then
+            echo "ERROR: Image did not shrink as expected ($ORIG_SIZE -> $SHRUNK_SIZE)" >&2
+            exit 1
+          fi
+
+          # Verify partition 2 filesystem integrity, sentinel, and systemd auto-expand payload
+          NEW_PARTED_OUT="$(parted -ms "$IMG" unit B print)"
+          NEW_P2_LINE="$(echo "$NEW_PARTED_OUT" | awk -F: '$1 == "2" { print }')"
+          NEW_P2_START="$(echo "$NEW_P2_LINE" | cut -d: -f2 | tr -d 'B')"
+          NEW_P2_SIZE="$(echo "$NEW_P2_LINE" | cut -d: -f4 | tr -d 'B')"
+
+          LOOP_P2="$(sudo losetup -f --show -o "$NEW_P2_START" --sizelimit "$NEW_P2_SIZE" "$IMG")"
+          sudo e2fsck -fn "$LOOP_P2"
+
+          sudo mount -o ro "$LOOP_P2" "$MNT"
+          ACTUAL_SHA="$(sha256sum "$MNT/etc/smoke-sentinel" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "ERROR: Sentinel SHA256 mismatch ($ACTUAL_SHA != $EXPECTED_SHA)" >&2
+            exit 1
+          fi
+          test -f "$MNT/etc/systemd/system/pishrink-expand.service"
+          test -L "$MNT/etc/systemd/system/sysinit.target.wants/pishrink-expand.service"
+          test -x "$MNT/usr/local/sbin/pishrink-expand.sh"
+          test ! -e "$MNT/PiShrink_zero_file"
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP_P2"
+          LOOP_P2=""
+
+          echo "Production Docker smoke test passed!"
+
+  distro-matrix:
+    name: Real Distro (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.distro == 'all' || inputs.distro == '') && '["pios","ubuntu","dietpi","armbian","void"]' || format('["{0}"]', inputs.distro)) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free extra disk space on runner
+        run: |
+          df -h / /tmp
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h / /tmp
+
+      - name: Install PiShrink, Tier 2, and QEMU arm64 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            parted \
+            e2fsprogs \
+            dosfstools \
+            fdisk \
+            util-linux \
+            kmod \
+            file \
+            gzip \
+            pigz \
+            xz-utils \
+            unzip \
+            udev \
+            curl \
+            ca-certificates \
+            qemu-system-arm \
+            cpio \
+            zstd \
+            dpkg
+
+      - name: Resolve ${{ matrix.distro }} release cache key
+        id: resolve-distro
+        env:
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          set -euo pipefail
+          CACHE_KEY="$(bash tests/lib/distros.sh resolve-cache-key "$DISTRO")"
+          if [[ -z "$CACHE_KEY" || "$CACHE_KEY" == *$'\n'* ]]; then
+            echo "ERROR: Invalid cache key resolved for $DISTRO: '$CACHE_KEY'" >&2
+            exit 1
+          fi
+          echo "Resolved $DISTRO cache key: $CACHE_KEY"
+          echo "cache_key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ${{ matrix.distro }} arm64 image
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pishrink-tests/${{ matrix.distro }}
+          key: pishrink-distro-${{ matrix.distro }}-${{ steps.resolve-distro.outputs.cache_key }}
+
+      - name: Cache QEMU arm64 kernel and initrd
+        if: github.event_name != 'workflow_dispatch' || inputs.run_qemu_boot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pishrink-tests/qemu-arm64
+          key: pishrink-qemu-arm64-${{ hashFiles('tests/tier3_boot.sh') }}
+          restore-keys: |
+            pishrink-qemu-arm64-
+
+      - name: Run ${{ matrix.distro }} integration tests
+        env:
+          DISTRO: ${{ matrix.distro }}
+          RUN_QEMU_BOOT: ${{ github.event_name != 'workflow_dispatch' || inputs.run_qemu_boot }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/pishrink-tests" /tmp/pishrink-ci-logs
+          ARGS=(--distro "$DISTRO" --distros)
+          if [[ "$RUN_QEMU_BOOT" == "true" ]]; then
+            ARGS+=(--boot)
+          fi
+          echo "Running: sudo ./tests/run-tests.sh ${ARGS[*]}"
+          sudo env \
+            PISHRINK_TEST_TMPDIR=/tmp \
+            PISHRINK_TEST_CACHE="$HOME/.cache/pishrink-tests" \
+            PISHRINK_TEST_LOGDIR=/tmp/pishrink-ci-logs \
+            ./tests/run-tests.sh "${ARGS[@]}" 2>&1 | tee "/tmp/pishrink-ci-logs/run-tests-${DISTRO}.log"
+
+      - name: Fix cache directory ownership
+        if: always()
+        run: |
+          if [ -d "$HOME/.cache/pishrink-tests" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$HOME/.cache/pishrink-tests"
+          fi
+
+      - name: Collect failure logs
+        if: failure()
+        run: |
+          mkdir -p /tmp/pishrink-ci-logs
+          sudo bash -c '
+            cp -a /tmp/pishrink-tier*/*.log /tmp/pishrink-ci-logs/ 2>/dev/null || true
+            cp -a /tmp/pishrink-*.log /tmp/pishrink-ci-logs/ 2>/dev/null || true
+            cp -a ./*.log /tmp/pishrink-ci-logs/ 2>/dev/null || true
+          '
+          sudo chown -R "$(id -u):$(id -g)" /tmp/pishrink-ci-logs || true
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: distro-${{ matrix.distro }}-failure-logs
+          path: /tmp/pishrink-ci-logs
+          if-no-files-found: ignore

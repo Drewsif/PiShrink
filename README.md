@@ -31,26 +31,26 @@ If you specify the `newimagefile.img` parameter, the script will make a copy of 
 * `-a` will use option -f9 for pigz and option -T0 for xz and compress in parallel.
 * `-d` will create a logfile `pishrink.log` which may help for problem analysis.
 
-Default options for compressors can be overwritten by defining PISHRINK_GZIP or PSHRINK_XZ environment variables for gzip and xz.
+Default options for compressors can be overwritten by defining PISHRINK_GZIP or PISHRINK_XZ environment variables for gzip and xz.
 
 ## Prerequisites ##
 
 If you are running PiShrink in VirtualBox you will likely encounter an error if you
 attempt to use VirtualBox's "Shared Folder" feature. You can copy the image you wish to
 shrink on to the VM from a Shared Folder, but shrinking directly from the Shared Folder
-is know to cause issues.
+is known to cause issues.
 
 If using Ubuntu, you will likely see an error about `e2fsck` being out of date and `metadata_csum`. The simplest fix for this is to use Ubuntu 16.10 and up, as it will save you a lot of hassle in the long run.
 
 PiShrink will shrink the last partition of your image. If that partition is not ext2, ext3, or ext4 it will not be able to shrink your image.
 If the last partition is not the root filesystem partition, auto resizing will not run on boot.
-If you want to use auto resizing on a distro using Systemd, you should ensure you [Enabled /etc/rc.local Compatibility](https://www.linuxbabe.com/linux-server/how-to-enable-etcrc-local-with-systemd).
+PiShrink automatically configures a native systemd auto-expand service (`pishrink-expand.service`) on systemd distros and falls back to `/etc/rc.local` on non-systemd distros.
 
 ## Installation ##
 
 ### Linux Instructions ###
 
-If you are on Debian/Ubuntu you can install all the packages you would need by running: `sudo apt update && sudo apt install -y wget parted gzip pigz xz-utils udev e2fsprogs`
+If you are on Debian/Ubuntu you can install all the packages you would need by running: `sudo apt update && sudo apt install -y wget curl parted gzip pigz xz-utils udev e2fsprogs`
 
 Run the block below to install PiShrink onto your system.
 
@@ -66,7 +66,7 @@ PiShrink can be ran on Windows using [Windows Subsystem for Linux](https://learn
 
 1. In an Administrator command prompt run `wsl --install -d Debian`. You will likely need to reboot after. Please check [Microsoft's documentation](https://learn.microsoft.com/en-us/windows/wsl/install) if you run into issues.
 2. Open the `Debian` app from your start menu.
-3. Run `sudo apt update && sudo apt install -y wget parted gzip pigz xz-utils udev e2fsprogs`
+3. Run `sudo apt update && sudo apt install -y wget curl parted gzip pigz xz-utils udev e2fsprogs`
 4. Go to the Linux Instructions section above, do that and you're good to go! Your C:\ drive is mounted at /mnt/c/
 
 ### MacOS Instructions ###
@@ -74,7 +74,7 @@ PiShrink can be ran on Windows using [Windows Subsystem for Linux](https://learn
 > [!NOTE]
 > These instructions were sourced from the community and should work on Macs.
 
-1. [Installer Docker](https://docs.docker.com/docker-for-mac/install/).
+1. [Install Docker](https://docs.docker.com/docker-for-mac/install/).
 2. Clone this repo and cd into the pishrink directory:
    ```bash
    git clone https://github.com/Drewsif/PiShrink && cd PiShrink
@@ -123,6 +123,24 @@ The filesystem on /dev/loop1 is now 773603 blocks long.
 
 Shrunk pi.img from 30G to 3.1G
 ```
+
+## Testing ##
+
+Run the automated test suite in Docker (recommended for WSL2, macOS, or hosts without disk-image tools):
+
+```bash
+./tests/run-tests.sh --docker --fast   # Fast lint + synthetic suite (Tier 1)
+./tests/run-tests.sh --docker          # All tiers (synthetic, real arm64 distros, QEMU boot)
+```
+
+Or natively on Linux:
+
+```bash
+sudo ./tests/run-tests.sh --fast
+sudo ./tests/run-tests.sh
+```
+
+See [tests/README.md](tests/README.md) for details on the test tiers, supported distros, caching, and adding tests.
 
 ## Contributing ##
 

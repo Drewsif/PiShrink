@@ -4,7 +4,7 @@
 # Description: PiShrink is a bash script that automatically shrink a pi image that will then resize to the max size of the SD card on boot.
 # Link: https://github.com/Drewsif/PiShrink
 
-version="v26.03.16"
+version="v26.12.16"
 startSeconds=$SECONDS
 
 CURRENT_DIR="$(pwd)"
@@ -28,8 +28,14 @@ function error() {
 }
 
 function cleanup() {
-	if losetup "$loopback" &>/dev/null; then
+	if [ -n "$mountdir" ] && mountpoint -q "$mountdir" 2>/dev/null; then
+		umount "$mountdir" 2>/dev/null
+	fi
+	if [ -n "$loopback" ] && losetup "$loopback" &>/dev/null; then
 		losetup -d "$loopback"
+	fi
+	if [ -n "$mountdir" ] && [ -d "$mountdir" ]; then
+		rmdir "$mountdir" 2>/dev/null
 	fi
 	if [ "$debug" = true ]; then
 		local old_owner=$(stat -c %u:%g "$src")
@@ -71,6 +77,490 @@ fi
 
 }
 
+function rollback_autoexpand() {
+    if [ -z "$autoexpand_method" ]; then
+        return
+    fi
+    if [ -z "$mountdir" ]; then
+        mountdir=$(mktemp -d)
+    fi
+    if mount "$loopback" "$mountdir"; then
+        if [ "$autoexpand_method" = "systemd" ]; then
+            rm -f "$mountdir/etc/systemd/system/sysinit.target.wants/pishrink-expand.service"
+            rm -f "$mountdir/etc/systemd/system/pishrink-expand.service"
+            rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+        elif [ "$autoexpand_method" = "rc.local" ]; then
+            if [ -f "$mountdir/etc/rc.local.bak" ]; then
+                mv -f "$mountdir/etc/rc.local.bak" "$mountdir/etc/rc.local"
+            fi
+            rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+        fi
+        umount "$mountdir"
+    else
+        info "WARNING: Unable to mount loopback to roll back autoexpand changes"
+    fi
+}
+
+function write_expand_script() {
+    if ! mkdir -p "$mountdir/usr/local/sbin"; then
+        info "Unable to create /usr/local/sbin, autoexpand will not be enabled"
+        return 1
+    fi
+
+    if ! cat <<'EOFEXPAND' > "$mountdir/usr/local/sbin/pishrink-expand.sh"
+#!/usr/bin/env bash
+## PiShrink https://github.com/Drewsif/PiShrink ##
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LANGUAGE=C
+export LC_ALL=C
+export LANG=C
+
+ROOT_SOURCE=""
+ROOT_DEV=""
+ROOT_DISK=""
+ROOT_PART=""
+DISK_NAME=""
+PART_NAME=""
+PART_NUM=""
+
+log() {
+  echo "pishrink-expand: $*"
+}
+
+err() {
+  echo "pishrink-expand: ERROR: $*" >&2
+}
+
+resolve_root_device() {
+  local maj_min="" hex_mm="" mp_mm="" sys_part=""
+  local cmdline_root="" resolved_cmdline="" token=""
+  local -a cmdline_tokens=()
+
+  if command -v findmnt >/dev/null 2>&1; then
+    ROOT_SOURCE="$(findmnt -n -o SOURCE / 2>/dev/null | tail -n 1 || true)"
+  fi
+  if [ -z "$ROOT_SOURCE" ] && [ -r /proc/mounts ]; then
+    ROOT_SOURCE="$(awk '$2 == "/" && $1 != "rootfs" { dev=$1 } END { print dev }' /proc/mounts 2>/dev/null || true)"
+  fi
+
+  # Strip btrfs/mount subvolume suffix (e.g. /dev/sda2[/@])
+  ROOT_SOURCE="${ROOT_SOURCE%%\[*\]}"
+
+  if [ -n "$ROOT_SOURCE" ] && [ -e "$ROOT_SOURCE" ]; then
+    ROOT_DEV="$(readlink -f "$ROOT_SOURCE" 2>/dev/null || echo "$ROOT_SOURCE")"
+  fi
+
+  # Resolve major:minor from block device node first (works for btrfs too)
+  if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+    hex_mm="$(stat -L -c '%t:%T' "$ROOT_DEV" 2>/dev/null || true)"
+    if [[ "$hex_mm" =~ ^[0-9a-fA-F]+:[0-9a-fA-F]+$ ]]; then
+      maj_min="$((16#${hex_mm%%:*})):$((16#${hex_mm##*:}))"
+    fi
+  fi
+
+  # Handle /dev/root or missing node via mountpoint -d /
+  if [ -z "$maj_min" ] || [[ "$maj_min" == 0:* ]] || [ ! -e "/sys/dev/block/$maj_min" ]; then
+    maj_min=""
+    if command -v mountpoint >/dev/null 2>&1; then
+      mp_mm="$(mountpoint -d / 2>/dev/null || true)"
+      if [[ "$mp_mm" =~ ^[1-9][0-9]*:[0-9]+$ ]] && [ -e "/sys/dev/block/$mp_mm" ]; then
+        maj_min="$mp_mm"
+      fi
+    fi
+  fi
+
+  # Fallback to /proc/cmdline root=... if still unresolved
+  if [ -z "$maj_min" ] && [ -r /proc/cmdline ]; then
+    read -r -a cmdline_tokens < /proc/cmdline || true
+    if [ "${#cmdline_tokens[@]}" -gt 0 ]; then
+      for token in "${cmdline_tokens[@]}"; do
+        case "$token" in
+          root=*) cmdline_root="${token#root=}" ;;
+        esac
+      done
+    fi
+    case "$cmdline_root" in
+      PARTUUID=*|UUID=*|PARTLABEL=*|LABEL=*)
+        if command -v blkid >/dev/null 2>&1; then
+          resolved_cmdline="$(blkid -t "$cmdline_root" -o device 2>/dev/null | head -n 1 || true)"
+        fi
+        ;;
+      /dev/*)
+        resolved_cmdline="$cmdline_root"
+        ;;
+    esac
+    if [ -n "$resolved_cmdline" ] && [ -b "$resolved_cmdline" ]; then
+      ROOT_DEV="$(readlink -f "$resolved_cmdline" 2>/dev/null || echo "$resolved_cmdline")"
+      hex_mm="$(stat -L -c '%t:%T' "$ROOT_DEV" 2>/dev/null || true)"
+      if [[ "$hex_mm" =~ ^[0-9a-fA-F]+:[0-9a-fA-F]+$ ]]; then
+        maj_min="$((16#${hex_mm%%:*})):$((16#${hex_mm##*:}))"
+      fi
+    fi
+  fi
+
+  if [ -n "$maj_min" ] && [ -e "/sys/dev/block/$maj_min" ]; then
+    sys_part="$(readlink -f "/sys/dev/block/$maj_min")"
+    if [ -r "$sys_part/partition" ]; then
+      PART_NUM="$(cat "$sys_part/partition")"
+      PART_NAME="$(basename "$sys_part")"
+      DISK_NAME="$(basename "$(dirname "$sys_part")")"
+      ROOT_PART="/dev/$PART_NAME"
+      ROOT_DISK="/dev/$DISK_NAME"
+    else
+      err "Root device (${ROOT_DEV:-$ROOT_SOURCE}, $maj_min) is not a standard partition (no sysfs partition attribute); cannot auto-expand."
+      return 1
+    fi
+  elif [ -n "$ROOT_DEV" ] && [ "$ROOT_DEV" != "/dev/root" ]; then
+    # Fallback regex parsing if sysfs is unavailable
+    if [[ "$ROOT_DEV" =~ ^(/dev/(mmcblk[0-9]+|nvme[0-9]+n[0-9]+|loop[0-9]+|nbd[0-9]+|md[0-9]+))p([0-9]+)$ ]]; then
+      ROOT_DISK="${BASH_REMATCH[1]}"
+      PART_NUM="${BASH_REMATCH[3]}"
+      ROOT_PART="$ROOT_DEV"
+      DISK_NAME="$(basename "$ROOT_DISK")"
+      PART_NAME="$(basename "$ROOT_PART")"
+    elif [[ "$ROOT_DEV" =~ ^(/dev/[a-z]+)([0-9]+)$ ]]; then
+      ROOT_DISK="${BASH_REMATCH[1]}"
+      PART_NUM="${BASH_REMATCH[2]}"
+      ROOT_PART="$ROOT_DEV"
+      DISK_NAME="$(basename "$ROOT_DISK")"
+      PART_NAME="$(basename "$ROOT_PART")"
+    fi
+  fi
+
+  if [ -z "$ROOT_DISK" ] || [ -z "$ROOT_PART" ] || ! [[ "$PART_NUM" =~ ^[0-9]+$ ]] || [ ! -b "$ROOT_DISK" ] || [ ! -b "$ROOT_PART" ]; then
+    err "Failed to resolve root disk/partition (source='${ROOT_SOURCE}', disk='${ROOT_DISK}', part='${ROOT_PART}', num='${PART_NUM}')."
+    return 1
+  fi
+
+  return 0
+}
+
+get_partition_size() {
+  local part_size=""
+  if [ -r "/sys/class/block/${DISK_NAME}/${PART_NAME}/size" ]; then
+    part_size="$(cat "/sys/class/block/${DISK_NAME}/${PART_NAME}/size")"
+    if [[ "$part_size" =~ ^[0-9]+$ ]]; then
+      echo "$part_size"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+get_trailing_sectors() {
+  local disk_sectors="" part_start="" part_size="" part_end=0
+  if [ -r "/sys/class/block/${DISK_NAME}/size" ] && \
+     [ -r "/sys/class/block/${DISK_NAME}/${PART_NAME}/start" ] && \
+     [ -r "/sys/class/block/${DISK_NAME}/${PART_NAME}/size" ]; then
+    disk_sectors="$(cat "/sys/class/block/${DISK_NAME}/size")"
+    part_start="$(cat "/sys/class/block/${DISK_NAME}/${PART_NAME}/start")"
+    part_size="$(cat "/sys/class/block/${DISK_NAME}/${PART_NAME}/size")"
+    if [[ "$disk_sectors" =~ ^[0-9]+$ ]] && [[ "$part_start" =~ ^[0-9]+$ ]] && [[ "$part_size" =~ ^[0-9]+$ ]]; then
+      part_end=$((part_start + part_size))
+      if (( disk_sectors > part_end )); then
+        echo $((disk_sectors - part_end))
+      else
+        echo 0
+      fi
+      return 0
+    fi
+  fi
+  return 1
+}
+
+is_gpt_disk() {
+  local pttype="" sfdisk_label=""
+  if command -v blkid >/dev/null 2>&1; then
+    pttype="$(blkid -p -o value -s PTTYPE "$ROOT_DISK" 2>/dev/null || true)"
+    if [ "$pttype" = "gpt" ]; then
+      return 0
+    elif [ -n "$pttype" ]; then
+      return 1
+    fi
+  fi
+  if command -v sfdisk >/dev/null 2>&1; then
+    sfdisk_label="$(sfdisk -l "$ROOT_DISK" 2>/dev/null | awk '/[Dd]isklabel [Tt]ype:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print tolower($0); exit }' || true)"
+    if [ "$sfdisk_label" = "gpt" ]; then
+      return 0
+    elif [ -n "$sfdisk_label" ]; then
+      return 1
+    fi
+  fi
+  if command -v parted >/dev/null 2>&1; then
+    if parted -ms "$ROOT_DISK" print 2>/dev/null | grep -qi ':gpt:'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+fix_gpt_header() {
+  log "Detected GPT partition table on ${ROOT_DISK}; relocating backup GPT header if needed"
+  if command -v sgdisk >/dev/null 2>&1; then
+    if sgdisk -e "$ROOT_DISK"; then
+      return 0
+    fi
+    err "sgdisk -e failed on ${ROOT_DISK}; trying fallback GPT header fix"
+  fi
+  if command -v sfdisk >/dev/null 2>&1 && sfdisk --help 2>&1 | grep -q -- '--relocate'; then
+    local -a sfdisk_reloc_opts=(--no-reread)
+    if sfdisk --help 2>&1 | grep -q -- '--no-tell-kernel'; then
+      sfdisk_reloc_opts+=(--no-tell-kernel)
+    fi
+    if sfdisk "${sfdisk_reloc_opts[@]}" --relocate gpt-bak-std "$ROOT_DISK"; then
+      return 0
+    fi
+    err "sfdisk --relocate gpt-bak-std failed on ${ROOT_DISK}; trying fallback GPT header fix"
+  fi
+  if command -v parted >/dev/null 2>&1; then
+    if parted --help 2>&1 | grep -q -- '--fix'; then
+      if parted -s -f "$ROOT_DISK" print >/dev/null; then
+        return 0
+      fi
+    else
+      if printf 'Fix\n' | parted ---pretend-input-tty "$ROOT_DISK" print >/dev/null; then
+        return 0
+      fi
+    fi
+    err "parted GPT header fix failed on ${ROOT_DISK}"
+  fi
+  err "Unable to relocate GPT backup header on ${ROOT_DISK}"
+  return 1
+}
+
+notify_kernel_partition_table() {
+  local pre_part_size="${1:-}"
+  local post_part_size="" updated_trailing="" reload_ok=false sysfs_checked=false
+
+  if command -v partx >/dev/null 2>&1; then
+    if partx -u -n "$PART_NUM" "$ROOT_DISK" || partx -u "$ROOT_DISK"; then
+      reload_ok=true
+    fi
+  fi
+  if [ "$reload_ok" != true ] && command -v partprobe >/dev/null 2>&1; then
+    if partprobe "$ROOT_DISK"; then
+      reload_ok=true
+    fi
+  fi
+
+  # Verify via sysfs that the kernel sees an expanded partition (also covers BLKPG tools like parted)
+  post_part_size="$(get_partition_size || true)"
+  if [[ "$pre_part_size" =~ ^[0-9]+$ ]] && [[ "$post_part_size" =~ ^[0-9]+$ ]]; then
+    sysfs_checked=true
+    if (( post_part_size > pre_part_size )); then
+      return 0
+    fi
+  fi
+
+  updated_trailing="$(get_trailing_sectors || true)"
+  if [[ "$updated_trailing" =~ ^[0-9]+$ ]]; then
+    sysfs_checked=true
+    if (( updated_trailing <= 2048 )); then
+      return 0
+    fi
+  fi
+
+  if [ "$sysfs_checked" = true ]; then
+    if [ "$reload_ok" = true ]; then
+      # Kernel reloaded partition table without error, yet partition did not grow (silent no-op)
+      return 1
+    fi
+    # Kernel could not reload partition table online; expansion will complete on next boot
+    return 2
+  fi
+
+  # Sysfs unavailable: fall back to reload exit status
+  if [ "$reload_ok" = true ]; then
+    return 0
+  fi
+  return 2
+}
+
+settle_udev() {
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle >/dev/null 2>&1 || true
+  fi
+}
+
+expand_partition() {
+  local trailing_sectors="" pre_part_size="" growpart_out="" growpart_rc=0 notify_rc=0 gpt_disk=false
+
+  if is_gpt_disk; then
+    gpt_disk=true
+  fi
+
+  if trailing_sectors="$(get_trailing_sectors)"; then
+    if (( trailing_sectors <= 2048 )); then
+      log "Partition ${ROOT_PART} already extends to end of ${ROOT_DISK} (${trailing_sectors} trailing sectors); skipping partition resize."
+      return 0
+    fi
+  fi
+
+  pre_part_size="$(get_partition_size || true)"
+
+  # Method 1: growpart (handles MBR, GPT header relocation, and kernel notification)
+  if command -v growpart >/dev/null 2>&1; then
+    growpart_rc=0
+    growpart_out="$(growpart "$ROOT_DISK" "$PART_NUM" 2>&1)" || growpart_rc=$?
+    [ -n "$growpart_out" ] && echo "$growpart_out"
+    if [ "$growpart_rc" -eq 0 ]; then
+      log "growpart expanded ${ROOT_PART}"
+      settle_udev
+      return 0
+    elif [ "$growpart_rc" -eq 1 ] && [[ "$growpart_out" == *NOCHANGE* ]]; then
+      log "Partition ${ROOT_PART} is already at maximum size (growpart NOCHANGE)."
+      return 0
+    else
+      err "growpart failed (rc=${growpart_rc}); trying fallback tools"
+    fi
+  fi
+
+  # For sfdisk/parted on GPT, relocate backup GPT header to physical disk end first
+  if [ "$gpt_disk" = true ]; then
+    if ! fix_gpt_header; then
+      log "WARNING: Could not relocate GPT backup header on ${ROOT_DISK}; attempting resize tools anyway"
+    fi
+  fi
+
+  # Method 2: sfdisk (part of util-linux/fdisk, widely preinstalled)
+  if command -v sfdisk >/dev/null 2>&1; then
+    local -a sfdisk_opts=(--no-reread)
+    if sfdisk --help 2>&1 | grep -q -- '--no-tell-kernel'; then
+      sfdisk_opts+=(--no-tell-kernel)
+    fi
+    if echo ', +' | sfdisk "${sfdisk_opts[@]}" -N "$PART_NUM" "$ROOT_DISK"; then
+      notify_rc=0
+      notify_kernel_partition_table "$pre_part_size" || notify_rc=$?
+      if [ "$notify_rc" -eq 0 ]; then
+        log "sfdisk expanded ${ROOT_PART}"
+        settle_udev
+        return 0
+      elif [ "$notify_rc" -eq 2 ]; then
+        err "Partition table updated by sfdisk on ${ROOT_DISK}, but kernel could not reload it online; expansion will complete on next boot."
+        return 2
+      fi
+      err "sfdisk exited 0 on ${ROOT_DISK}, but partition ${ROOT_PART} did not grow; trying fallback tools"
+    else
+      err "sfdisk failed on ${ROOT_DISK}; trying fallback tools"
+    fi
+  fi
+
+  # Method 3: parted
+  if command -v parted >/dev/null 2>&1; then
+    local parted_ok=false
+    if parted --help 2>&1 | grep -q -- '--fix'; then
+      if parted -s -f "$ROOT_DISK" resizepart "$PART_NUM" 100% || \
+         printf 'Yes\n' | parted ---pretend-input-tty "$ROOT_DISK" resizepart "$PART_NUM" 100%; then
+        parted_ok=true
+      fi
+    else
+      if parted -s "$ROOT_DISK" resizepart "$PART_NUM" 100% || \
+         printf 'Yes\n' | parted ---pretend-input-tty "$ROOT_DISK" resizepart "$PART_NUM" 100%; then
+        parted_ok=true
+      fi
+    fi
+
+    if [ "$parted_ok" = true ]; then
+      notify_rc=0
+      notify_kernel_partition_table "$pre_part_size" || notify_rc=$?
+      if [ "$notify_rc" -eq 0 ]; then
+        log "parted expanded ${ROOT_PART}"
+        settle_udev
+        return 0
+      elif [ "$notify_rc" -eq 2 ]; then
+        err "Partition table updated by parted on ${ROOT_DISK}, but kernel could not reload it online; expansion will complete on next boot."
+        return 2
+      fi
+      err "parted exited 0 on ${ROOT_DISK}, but partition ${ROOT_PART} did not grow; trying fallback tools"
+    else
+      err "parted failed on ${ROOT_DISK}; trying fallback tools"
+    fi
+  fi
+
+  # Method 4: raspi-config (Raspberry Pi OS fallback)
+  if command -v raspi-config >/dev/null 2>&1; then
+    if raspi-config --expand-rootfs; then
+      notify_rc=0
+      notify_kernel_partition_table "$pre_part_size" || notify_rc=$?
+      if [ "$notify_rc" -eq 0 ]; then
+        log "raspi-config expanded ${ROOT_PART}"
+        settle_udev
+        return 0
+      elif [ "$notify_rc" -eq 2 ]; then
+        err "raspi-config updated ${ROOT_DISK}, but kernel could not reload partition table online; expansion will complete on next boot."
+        return 2
+      fi
+      err "raspi-config --expand-rootfs exited 0, but partition ${ROOT_PART} did not grow"
+    else
+      err "raspi-config --expand-rootfs failed"
+    fi
+  fi
+
+  err "No supported partition resize tool (growpart, sfdisk, parted, raspi-config) succeeded for ${ROOT_PART}."
+  return 1
+}
+
+cleanup_autoexpand() {
+  log "Disabling and removing PiShrink auto-expand..."
+  rm -f /etc/systemd/system/sysinit.target.wants/pishrink-expand.service
+  rm -f /etc/systemd/system/pishrink-expand.service
+  if [ -f /etc/rc.local.bak ] && [ -f /etc/rc.local ] && \
+     grep -q "## PiShrink https://github.com/Drewsif/PiShrink ##" /etc/rc.local 2>/dev/null; then
+    mv -f /etc/rc.local.bak /etc/rc.local || err "Failed to restore /etc/rc.local from /etc/rc.local.bak"
+  fi
+  rm -f /usr/local/sbin/pishrink-expand.sh
+}
+
+main() {
+  local rc=0
+
+  if ! resolve_root_device; then
+    exit 1
+  fi
+
+  log "Resolved root partition=${ROOT_PART}, disk=${ROOT_DISK}, part_num=${PART_NUM}"
+
+  expand_partition || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    err "Partition expansion did not complete (rc=${rc}); leaving auto-expand enabled."
+    exit 1
+  fi
+
+  if ! command -v resize2fs >/dev/null 2>&1; then
+    err "resize2fs is not installed; cannot expand filesystem on ${ROOT_PART}."
+    exit 1
+  fi
+
+  log "Expanding filesystem on ${ROOT_PART}..."
+  if ! resize2fs "$ROOT_PART"; then
+    err "resize2fs failed on ${ROOT_PART}; leaving auto-expand enabled."
+    exit 1
+  fi
+
+  log "Root filesystem expansion succeeded on ${ROOT_PART}."
+  cleanup_autoexpand
+  exit 0
+}
+
+main "$@"
+EOFEXPAND
+    then
+        rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+        info "Unable to write pishrink-expand.sh, autoexpand will not be enabled"
+        return 1
+    fi
+
+    if ! chmod 755 "$mountdir/usr/local/sbin/pishrink-expand.sh"; then
+        rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+        info "Unable to set permissions on pishrink-expand.sh, autoexpand will not be enabled"
+        return 1
+    fi
+
+    return 0
+}
+
 function set_autoexpand() {
     #Make pi expand rootfs on next boot
     mountdir=$(mktemp -d)
@@ -89,80 +579,100 @@ function set_autoexpand() {
         return
     fi
 
-    if [[ ! -f "$mountdir/etc/rc.local" ]]; then
-        info "An existing /etc/rc.local was not found, autoexpand may fail..."
-    fi
+    if { [ ! -L "$mountdir/usr/lib/systemd/systemd" ] && [ -f "$mountdir/usr/lib/systemd/systemd" ] && [ -x "$mountdir/usr/lib/systemd/systemd" ]; } || \
+       { [ ! -L "$mountdir/lib" ] && [ ! -L "$mountdir/lib/systemd/systemd" ] && [ -f "$mountdir/lib/systemd/systemd" ] && [ -x "$mountdir/lib/systemd/systemd" ]; }; then
+        if ! mkdir -p "$mountdir/etc/systemd/system" "$mountdir/etc/systemd/system/sysinit.target.wants"; then
+            info "Unable to create systemd autoexpand directories, autoexpand will not be enabled"
+            umount "$mountdir"
+            return
+        fi
 
-    if ! grep -q "## PiShrink https://github.com/Drewsif/PiShrink ##" "$mountdir/etc/rc.local"; then
-      echo "Creating new /etc/rc.local"
-    if [ -f "$mountdir/etc/rc.local" ]; then
-        mv "$mountdir/etc/rc.local" "$mountdir/etc/rc.local.bak"
-    fi
+        if ! write_expand_script; then
+            umount "$mountdir"
+            return
+        fi
 
-cat <<'EOFRC' > "$mountdir/etc/rc.local"
-#!/bin/bash
-## PiShrink https://github.com/Drewsif/PiShrink ##
-do_expand_rootfs() {
-  ROOT_PART=$(mount | sed -n 's|^/dev/\(.*\) on / .*|\1|p')
+        if ! cat <<'EOFUNIT' > "$mountdir/etc/systemd/system/pishrink-expand.service"
+[Unit]
+Description=PiShrink Root Filesystem Auto-Expand
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/usr/local/sbin/pishrink-expand.sh
 
-  PART_NUM=${ROOT_PART#mmcblk0p}
-  if [ "$PART_NUM" = "$ROOT_PART" ]; then
-    echo "$ROOT_PART is not an SD card. Don't know how to expand"
-    return 0
-  fi
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pishrink-expand.sh
+TimeoutStartSec=0
+StandardOutput=journal+console
+StandardError=journal+console
 
-  # Get the starting offset of the root partition
-  PART_START=$(parted /dev/mmcblk0 -ms unit s p | grep "^${PART_NUM}" | cut -f 2 -d: | sed 's/[^0-9]//g')
-  [ "$PART_START" ] || return 1
-  # Return value will likely be error for fdisk as it fails to reload the
-  # partition table because the root fs is mounted
-  fdisk /dev/mmcblk0 <<EOF
-p
-d
-$PART_NUM
-n
-p
-$PART_NUM
-$PART_START
+[Install]
+WantedBy=sysinit.target
+EOFUNIT
+        then
+            rm -f "$mountdir/etc/systemd/system/pishrink-expand.service" "$mountdir/usr/local/sbin/pishrink-expand.sh"
+            info "Unable to write pishrink-expand.service, autoexpand will not be enabled"
+            umount "$mountdir"
+            return
+        fi
+        chmod 644 "$mountdir/etc/systemd/system/pishrink-expand.service"
 
-p
-w
-EOF
+        if ! ln -sf /etc/systemd/system/pishrink-expand.service "$mountdir/etc/systemd/system/sysinit.target.wants/pishrink-expand.service"; then
+            rm -f "$mountdir/etc/systemd/system/sysinit.target.wants/pishrink-expand.service" \
+                  "$mountdir/etc/systemd/system/pishrink-expand.service" \
+                  "$mountdir/usr/local/sbin/pishrink-expand.sh"
+            info "Unable to enable pishrink-expand.service, autoexpand will not be enabled"
+            umount "$mountdir"
+            return
+        fi
 
-cat <<EOF > /etc/rc.local &&
+        autoexpand_method="systemd"
+        info "Configured systemd auto-expand service (pishrink-expand.service)"
+    elif [ -f "$mountdir/etc/rc.local" ]; then
+        info "Systemd not detected in image, falling back to legacy /etc/rc.local autoexpand"
+        if ! grep -q "## PiShrink https://github.com/Drewsif/PiShrink ##" "$mountdir/etc/rc.local"; then
+          if ! write_expand_script; then
+            umount "$mountdir"
+            return
+          fi
+
+          echo "Creating new /etc/rc.local"
+          if ! mv "$mountdir/etc/rc.local" "$mountdir/etc/rc.local.bak"; then
+            rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+            info "Unable to back up /etc/rc.local, autoexpand will not be enabled"
+            umount "$mountdir"
+            return
+          fi
+
+          if ! cat <<'EOFRC' > "$mountdir/etc/rc.local"
 #!/bin/sh
-echo "Expanding /dev/$ROOT_PART"
-resize2fs /dev/$ROOT_PART
-rm -f /etc/rc.local; cp -fp /etc/rc.local.bak /etc/rc.local && /etc/rc.local
-
-EOF
-reboot
-exit
-}
-raspi_config_expand() {
-/usr/bin/env raspi-config --expand-rootfs
-if [[ $? != 0 ]]; then
-  return -1
-else
-  rm -f /etc/rc.local; cp -fp /etc/rc.local.bak /etc/rc.local && /etc/rc.local
-  reboot
-  exit
+## PiShrink https://github.com/Drewsif/PiShrink ##
+if [ -x /usr/local/sbin/pishrink-expand.sh ] && /usr/local/sbin/pishrink-expand.sh; then
+  if [ ! -e /usr/local/sbin/pishrink-expand.sh ] && [ -f /etc/rc.local ] && \
+     ! grep -q "## PiShrink https://github.com/Drewsif/PiShrink ##" /etc/rc.local 2>/dev/null; then
+    if [ -x /etc/rc.local ]; then
+      /etc/rc.local
+    elif [ -r /etc/rc.local ]; then
+      . /etc/rc.local
+    fi
+  fi
 fi
-}
-raspi_config_expand
-echo "WARNING: Using backup expand..."
-sleep 5
-do_expand_rootfs
-echo "ERROR: Expanding failed..."
-sleep 5
-if [[ -f /etc/rc.local.bak ]]; then
-  cp -fp /etc/rc.local.bak /etc/rc.local
-  /etc/rc.local
-fi
-exit 0
 EOFRC
+          then
+            mv -f "$mountdir/etc/rc.local.bak" "$mountdir/etc/rc.local"
+            rm -f "$mountdir/usr/local/sbin/pishrink-expand.sh"
+            info "Unable to write /etc/rc.local, autoexpand will not be enabled"
+            umount "$mountdir"
+            return
+          fi
 
-    chmod +x "$mountdir/etc/rc.local"
+          chmod +x "$mountdir/etc/rc.local"
+          autoexpand_method="rc.local"
+        fi
+    else
+        info "WARNING: Neither systemd nor /etc/rc.local was found in the image, autoexpand will not be enabled"
     fi
     umount "$mountdir"
 }
@@ -186,6 +696,7 @@ EOM
 }
 
 should_skip_autoexpand=false
+autoexpand_method=""
 debug=false
 update_check=true
 repair=false
@@ -341,6 +852,7 @@ checkFilesystem
 if ! minsize=$(resize2fs -P "$loopback"); then
 	rc=$?
 	error $LINENO "resize2fs failed with rc $rc"
+	rollback_autoexpand
 	exit 10
 fi
 minsize=$(cut -d ':' -f 2 <<< "$minsize" | tr -d ' ')
@@ -369,9 +881,7 @@ else
   rc=$?
   if (( $rc )); then
     error $LINENO "resize2fs failed with rc $rc"
-    mount "$loopback" "$mountdir"
-    mv "$mountdir/etc/rc.local.bak" "$mountdir/etc/rc.local"
-    umount "$mountdir"
+    rollback_autoexpand
     losetup -d "$loopback"
     exit 12
   else
@@ -389,6 +899,11 @@ else
   partnewsize=$(($minsize * $blocksize))
   newpartend=$(($partstart + $partnewsize))
   logVariables $LINENO partnewsize newpartend
+  orig_mbr_sig=""
+  parted_table_type="$(awk -F: '$0 == "BYT;" { getline; gsub(/\\:/, ""); print $6; exit }' <<< "$parted_output")"
+  if [ "$parted_table_type" = "msdos" ]; then
+    orig_mbr_sig="$(dd if="$img" bs=1 skip=440 count=4 2>/dev/null | od -An -tx1 | tr -d '[:space:]')"
+  fi
   parted -s -a minimal "$img" rm "$partnum"
   rc=$?
   if (( $rc )); then
@@ -401,6 +916,20 @@ else
   if (( $rc )); then
     error $LINENO "parted failed with rc $rc"
     exit 14
+  fi
+
+  if [[ "$orig_mbr_sig" =~ ^[0-9a-fA-F]{8}$ && "$orig_mbr_sig" != "00000000" ]]; then
+    new_mbr_sig="$(dd if="$img" bs=1 skip=440 count=4 2>/dev/null | od -An -tx1 | tr -d '[:space:]')"
+    if [ "$new_mbr_sig" != "$orig_mbr_sig" ]; then
+      info "Restoring MBR disk signature"
+      logVariables $LINENO orig_mbr_sig new_mbr_sig
+      printf "\\x${orig_mbr_sig:0:2}\\x${orig_mbr_sig:2:2}\\x${orig_mbr_sig:4:2}\\x${orig_mbr_sig:6:2}" | dd of="$img" bs=1 seek=440 count=4 conv=notrunc 2>/dev/null
+      rc=$?
+      if (( $rc )); then
+        error $LINENO "Failed to restore MBR disk signature (rc $rc)"
+        exit 14
+      fi
+    fi
   fi
 fi
 

@@ -1,12 +1,14 @@
-FROM debian:bookworm
+FROM debian:trixie
 
 # Install requirements
-RUN apt update && apt install -y wget parted gzip pigz xz-utils udev e2fsprogs && apt clean
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       curl ca-certificates parted gzip pigz xz-utils udev e2fsprogs \
+    && rm -rf /var/lib/apt/lists/*
 
 # Setup Env
 ENV LANG=C.UTF-8
 ENV TERM=xterm-256color
-ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /workdir
 
 # Copy pishrink in

@@ -1,0 +1,6 @@
+pishrink.log
+*.img
+*.img.gz
+*.img.xz
+.idea/
+.DS_Store
