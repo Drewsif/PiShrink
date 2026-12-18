@@ -923,7 +923,7 @@ else
     if [ "$new_mbr_sig" != "$orig_mbr_sig" ]; then
       info "Restoring MBR disk signature"
       logVariables $LINENO orig_mbr_sig new_mbr_sig
-      printf "\\x${orig_mbr_sig:0:2}\\x${orig_mbr_sig:2:2}\\x${orig_mbr_sig:4:2}\\x${orig_mbr_sig:6:2}" | dd of="$img" bs=1 seek=440 count=4 conv=notrunc 2>/dev/null
+      printf "\\x${orig_mbr_sig:0:2}\\x${orig_mbr_sig:2:2}\\x${orig_mbr_sig:4:2}\\x${orig_mbr_sig:6:2}" | dd of="$img" bs=1 seek=440 count=4 conv=notrunc,nocreat 2>/dev/null
       rc=$?
       if (( $rc )); then
         error $LINENO "Failed to restore MBR disk signature (rc $rc)"
@@ -947,7 +947,7 @@ if [[ "$endresult_last" == *free\; ]]; then
   info "Truncating image"
   endresult=$(cut -d ':' -f 2 <<< "$endresult_last" | tr -d 'B')
   logVariables $LINENO endresult
-  truncate -s "$endresult" "$img"
+  truncate -c -s "$endresult" "$img"
   rc=$?
   if (( $rc )); then
     error $LINENO "truncate failed with rc $rc"

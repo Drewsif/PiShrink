@@ -461,6 +461,7 @@ _CLEANUP_DONE=0
 : > "$_CLEANUP_REGISTRY_DIR/loops"
 : > "$_CLEANUP_REGISTRY_DIR/mounts"
 : > "$_CLEANUP_REGISTRY_DIR/tmps"
+: > "$_CLEANUP_REGISTRY_DIR/hooks"
 
 _registry_add() {
   local file="$1"
@@ -515,6 +516,14 @@ unmount_dir() {
 
 register_tmp() {
   _registry_add "tmps" "$1"
+}
+
+register_cleanup_hook() {
+  _registry_add "hooks" "$1"
+}
+
+unregister_cleanup_hook() {
+  _registry_remove "hooks" "$1"
 }
 
 cleanup_all() {
@@ -589,8 +598,21 @@ cleanup_all() {
     return 0
   fi
 
-  local item=""
+  local item="" i=0
   local -a items=()
+
+  # 0. Run registered cleanup hooks (reverse order)
+  if [[ -f "$_CLEANUP_REGISTRY_DIR/hooks" ]]; then
+    items=()
+    while IFS= read -r item; do
+      [[ -n "$item" ]] && items+=("$item")
+    done < "$_CLEANUP_REGISTRY_DIR/hooks"
+    for (( i=${#items[@]}-1; i>=0; i-- )); do
+      if declare -F "${items[$i]}" >/dev/null 2>&1; then
+        "${items[$i]}" || true
+      fi
+    done
+  fi
 
   # 1. Unmount registered mountpoints (reverse order)
   if [[ -f "$_CLEANUP_REGISTRY_DIR/mounts" ]]; then
@@ -598,7 +620,6 @@ cleanup_all() {
     while IFS= read -r item; do
       [[ -n "$item" ]] && items+=("$item")
     done < "$_CLEANUP_REGISTRY_DIR/mounts"
-    local i
     for (( i=${#items[@]}-1; i>=0; i-- )); do
       if mountpoint -q "${items[$i]}" 2>/dev/null; then
         umount "${items[$i]}" 2>/dev/null || umount -l "${items[$i]}" 2>/dev/null || true

@@ -566,6 +566,152 @@ EOF
   assert_eq "deadbeef" "$colon_disk_id" "colon-in-filename MBR preserves exact disk ID deadbeef across shrink"
 }
 
+_PROTECTED_REGULAR_FILE="/proc/sys/fs/protected_regular"
+_PROTECTED_REGULAR_ORIG=""
+_PROTECTED_REGULAR_TOGGLED=0
+
+_restore_protected_regular() {
+  if (( ${_PROTECTED_REGULAR_TOGGLED:-0} == 1 )) && [[ -n "${_PROTECTED_REGULAR_ORIG:-}" ]]; then
+    { printf '%s\n' "$_PROTECTED_REGULAR_ORIG" > "$_PROTECTED_REGULAR_FILE"; } 2>/dev/null || true
+    _PROTECTED_REGULAR_TOGGLED=0
+  fi
+  unregister_cleanup_hook "_restore_protected_regular"
+}
+
+test_sticky_dir_nonroot_image() {
+  # Regression test for GitHub issue #336:
+  # Under Linux fs.protected_regular=1 or 2 (default on Debian/Ubuntu/systemd),
+  # opening an existing non-root-owned file inside a sticky world-writable
+  # directory (such as /tmp) with O_CREAT fails with EACCES even as root.
+  # Both `truncate -s` (without -c) and `dd conv=notrunc` (without nocreat)
+  # pass O_CREAT and fail unless `-c` and `nocreat` are used.
+  local sticky_dir="$WORKDIR/sticky-tmp"
+  mkdir -p "$sticky_dir"
+  chown 0:0 "$sticky_dir"
+  chmod 1777 "$sticky_dir"
+
+  _PROTECTED_REGULAR_ORIG=""
+  _PROTECTED_REGULAR_TOGGLED=0
+  local prot_file="$_PROTECTED_REGULAR_FILE"
+  local cur_prot=""
+  if [[ -r "$prot_file" ]]; then
+    _PROTECTED_REGULAR_ORIG="$(cat "$prot_file" 2>/dev/null || true)"
+    cur_prot="$_PROTECTED_REGULAR_ORIG"
+    if [[ "$cur_prot" == "0" && -w "$prot_file" ]]; then
+      if { printf '2\n' > "$prot_file"; } 2>/dev/null; then
+        _PROTECTED_REGULAR_TOGGLED=1
+        register_cleanup_hook "_restore_protected_regular"
+        trap '_restore_protected_regular; trap - RETURN' RETURN
+        cur_prot="$(cat "$prot_file" 2>/dev/null || true)"
+      fi
+    fi
+  fi
+
+  # When fs.protected_regular >= 1 is active, prove the kernel actively enforces
+  # O_CREAT EACCES on a non-root file in our sticky 1777 directory so this test
+  # cannot pass vacuously.
+  if [[ "$cur_prot" == "1" || "$cur_prot" == "2" ]]; then
+    local probe="$sticky_dir/protected-regular-probe"
+    printf '0123456789' > "$probe"
+    chown 1234:5678 "$probe"
+    local probe_trunc_rc=0 probe_dd_rc=0
+    truncate -s 4 "$probe" >/dev/null 2>&1 || probe_trunc_rc=$?
+    assert_ne "0" "$probe_trunc_rc" \
+      "sticky dir probe: unguarded truncate -s fails under fs.protected_regular=$cur_prot"
+    printf 'X' | dd of="$probe" bs=1 count=1 conv=notrunc >/dev/null 2>&1 || probe_dd_rc=$?
+    assert_ne "0" "$probe_dd_rc" \
+      "sticky dir probe: unguarded dd conv=notrunc fails under fs.protected_regular=$cur_prot"
+    rm -f "$probe"
+  else
+    log_warn "fs.protected_regular is '${cur_prot:-unavailable}' and could not be enabled; running sticky-dir non-root shrink checks without O_CREAT enforcement probe"
+  fi
+
+  # 1. In-place shrink of a non-root-owned zeroed-bootcode MBR image in sticky 1777 dir.
+  #    Exercises both `dd of="$img" ... conv=notrunc,nocreat` (MBR disk ID restore)
+  #    and `truncate -c -s "$endresult" "$img"`.
+  local img="$sticky_dir/nonroot-inplace.img"
+  clone_fast_1part_template "$img"
+  dd if=/dev/zero of="$img" bs=1 count=440 conv=notrunc status=none
+  printf '\xbe\xba\xfe\xca' | dd of="$img" bs=1 seek=440 count=4 conv=notrunc status=none
+  chown 1234:5678 "$img"
+
+  local orig_size orig_disk_id
+  orig_size="$(stat -c %s "$img")"
+  orig_disk_id="$(get_disk_id "$img")"
+  assert_eq "cafebabe" "$orig_disk_id" "sticky dir in-place: initial MBR disk ID is cafebabe"
+
+  local out rc=0
+  out="$("$PISHRINK_SH" -n -s "$img" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "sticky dir in-place shrink of non-root-owned image exits 0 (issue #336)"
+  if (( rc != 0 )); then
+    echo "$out" >&2
+  else
+    assert_contains "$out" "Restoring MBR disk signature" \
+      "sticky dir in-place: exercised MBR disk signature restoration (dd conv=notrunc,nocreat)"
+
+    local new_size new_disk_id new_owner
+    new_size="$(stat -c %s "$img")"
+    new_disk_id="$(get_disk_id "$img")"
+    new_owner="$(stat -c %u:%g "$img")"
+
+    assert_lt "$new_size" "$orig_size" "sticky dir in-place: image file shrank"
+    assert_eq "cafebabe" "$new_disk_id" "sticky dir in-place: MBR disk ID preserved"
+    assert_eq "1234:5678" "$new_owner" "sticky dir in-place: non-root ownership preserved"
+
+    if has_no_trailing_free_space "$img"; then
+      log_pass "sticky dir in-place: no trailing unpartitioned space after truncation"
+    else
+      log_fail "sticky dir in-place: unexpected trailing unpartitioned space remains"
+    fi
+
+    if check_ext_fs "$img" 1; then
+      log_pass "sticky dir in-place: shrunk p1 passes e2fsck -fn"
+      verify_ext4_contents "$img" 1 "sticky dir in-place"
+    else
+      log_fail "sticky dir in-place: shrunk p1 failed e2fsck -fn"
+    fi
+  fi
+
+  # 2. Copy mode into sticky 1777 dir from a non-root-owned source.
+  #    pishrink.sh copies src -> dst and chowns dst to src's non-root owner before
+  #    shrinking/truncating dst inside the sticky dir.
+  local src="$WORKDIR/sticky-copy-src.img"
+  local dst="$sticky_dir/nonroot-copy-dst.img"
+  clone_fast_1part_template "$src"
+  chown 1234:5678 "$src"
+
+  local src_size
+  src_size="$(stat -c %s "$src")"
+  rc=0
+  out="$("$PISHRINK_SH" -n -s "$src" "$dst" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "sticky dir copy mode from non-root-owned src exits 0 (issue #336)"
+  if (( rc != 0 )); then
+    echo "$out" >&2
+  else
+    local dst_size dst_owner
+    dst_size="$(stat -c %s "$dst")"
+    dst_owner="$(stat -c %u:%g "$dst")"
+    assert_lt "$dst_size" "$src_size" "sticky dir copy mode: dst image shrank"
+    assert_eq "1234:5678" "$dst_owner" "sticky dir copy mode: dst retains src non-root ownership"
+
+    if has_no_trailing_free_space "$dst"; then
+      log_pass "sticky dir copy mode: dst has no trailing unpartitioned space"
+    else
+      log_fail "sticky dir copy mode: dst has unexpected trailing unpartitioned space"
+    fi
+
+    if check_ext_fs "$dst" 1; then
+      log_pass "sticky dir copy mode: dst p1 passes e2fsck -fn"
+      verify_ext4_contents "$dst" 1 "sticky dir copy mode"
+    else
+      log_fail "sticky dir copy mode: dst p1 failed e2fsck -fn"
+    fi
+  fi
+
+  _restore_protected_regular
+  trap - RETURN
+}
+
 # ---------------------------------------------------------------------------
 # 3. Single-partition MBR (p1 ext4 only)
 # ---------------------------------------------------------------------------
@@ -2039,6 +2185,7 @@ main() {
   run_test "2-part MBR: idempotency & already-shrunk path" test_2part_idempotency
   run_test "2-part MBR: copy mode (src unchanged, dst shrunk)" test_2part_copy_mode
   run_test "2-part MBR: zeroed-bootcode disk ID preserved (issue #255)" test_zero_bootcode_mbr_disk_id
+  run_test "Sticky dir (/tmp): non-root-owned image shrink & truncate (issue #336)" test_sticky_dir_nonroot_image
 
   # 3. Single-partition MBR
   run_test "1-part MBR: ext4-only layout" test_single_part_mbr
