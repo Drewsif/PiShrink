@@ -513,8 +513,45 @@ cleanup_autoexpand() {
   rm -f /usr/local/sbin/pishrink-expand.sh
 }
 
+check_root_readonly() {
+  local root_fstype="" root_opts=""
+
+  if command -v findmnt >/dev/null 2>&1; then
+    root_fstype="$(findmnt -n -o FSTYPE / 2>/dev/null | tail -n 1 || true)"
+    root_opts="$(findmnt -n -o OPTIONS / 2>/dev/null | tail -n 1 || true)"
+  fi
+
+  if [ -z "$root_fstype" ] && [ -r /proc/mounts ]; then
+    root_fstype="$(awk '$2 == "/" && $1 != "rootfs" { fs=$3 } END { print fs }' /proc/mounts 2>/dev/null || true)"
+  fi
+  if [ -z "$root_opts" ] && [ -r /proc/mounts ]; then
+    root_opts="$(awk '$2 == "/" && $1 != "rootfs" { opts=$4 } END { print opts }' /proc/mounts 2>/dev/null || true)"
+  fi
+
+  case "$root_fstype" in
+    overlay|overlayfs|squashfs|tmpfs|aufs)
+      echo "as ${root_fstype}"
+      return 0
+      ;;
+  esac
+
+  case ",${root_opts}," in
+    *,ro,*)
+      echo "read-only (${root_opts})"
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
 main() {
-  local rc=0
+  local rc=0 ro_reason=""
+
+  if ro_reason="$(check_root_readonly)"; then
+    log "Root filesystem is mounted ${ro_reason}; skipping auto-expand."
+    exit 0
+  fi
 
   if ! resolve_root_device; then
     exit 1
@@ -561,6 +598,80 @@ EOFEXPAND
     return 0
 }
 
+function is_readonly_rootfs() {
+    local rootfs="${1:-$mountdir}"
+    local fstab_reason=""
+
+    if [ -f "$rootfs/etc/fstab" ] && [ -r "$rootfs/etc/fstab" ] && [[ "$(readlink "$rootfs/etc/fstab" 2>/dev/null || true)" != /* ]]; then
+        if fstab_reason="$(awk '
+            {
+                sub(/\r$/, "")
+                if ($0 ~ /^[[:space:]]*(#|$)/) next
+                if (NF >= 4 && $2 == "/") {
+                    fstype = tolower($3)
+                    opts = $4
+                    found = 1
+                }
+            }
+            END {
+                if (!found) exit 1
+                if (fstype == "overlay" || fstype == "overlayfs") {
+                    print fstype " filesystem in /etc/fstab"
+                    exit 0
+                }
+                n = split(opts, arr, ",")
+                mode = ""
+                for (i = 1; i <= n; i++) {
+                    if (arr[i] == "ro" || arr[i] == "rw") {
+                        mode = arr[i]
+                    }
+                }
+                if (mode == "ro") {
+                    print "ro mount option in /etc/fstab"
+                    exit 0
+                }
+                exit 1
+            }
+        ' "$rootfs/etc/fstab")"; then
+            echo "$fstab_reason"
+            return 0
+        fi
+    fi
+
+    local overlay_val="" overlay_src="" cfg="" line="" val=""
+    for cfg in "$rootfs/etc/overlayroot.conf" "$rootfs/etc/overlayroot.local.conf"; do
+        if [ -f "$cfg" ] && [ -r "$cfg" ] && [[ "$(readlink "$cfg" 2>/dev/null || true)" != /* ]]; then
+            while IFS= read -r line || [ -n "$line" ]; do
+                line="${line%$'\r'}"
+                line="${line#"${line%%[![:space:]]*}"}"
+                case "$line" in
+                    ""|\#*) continue ;;
+                    overlayroot=*)
+                        val="${line#overlayroot=}"
+                        if [[ "$val" =~ ^\"([^\"]*)\"([[:space:]]*(#.*)?)?$ ]]; then
+                            val="${BASH_REMATCH[1]}"
+                        elif [[ "$val" =~ ^\'([^\']*)\'([[:space:]]*(#.*)?)?$ ]]; then
+                            val="${BASH_REMATCH[1]}"
+                        else
+                            val="${val%%#*}"
+                            val="${val%"${val##*[![:space:]]}"}"
+                        fi
+                        overlay_val="$val"
+                        overlay_src="/etc/${cfg##*/}"
+                        ;;
+                esac
+            done < "$cfg"
+        fi
+    done
+
+    if [ -n "$overlay_val" ] && [ "$overlay_val" != "disabled" ]; then
+        echo "overlayroot=${overlay_val} in ${overlay_src}"
+        return 0
+    fi
+
+    return 1
+}
+
 function set_autoexpand() {
     #Make pi expand rootfs on next boot
     mountdir=$(mktemp -d)
@@ -575,6 +686,13 @@ function set_autoexpand() {
 
     if [ ! -d "$mountdir/etc" ]; then
         info "/etc not found, autoexpand will not be enabled"
+        umount "$mountdir"
+        return
+    fi
+
+    local ro_reason=""
+    if ro_reason="$(is_readonly_rootfs "$mountdir")"; then
+        info "WARNING: Read-only root filesystem detected (${ro_reason}), autoexpand will not be enabled"
         umount "$mountdir"
         return
     fi

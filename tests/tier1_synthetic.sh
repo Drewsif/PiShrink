@@ -324,6 +324,19 @@ _cb_verify_rclocal_rolled_back() {
   _cb_verify_no_systemd "$mnt" "$label"
 }
 
+_cb_verify_rclocal_untouched() {
+  local mnt="$1"
+  local label="$2"
+  assert_file_not_exists "$mnt/etc/rc.local.bak" "$label: /etc/rc.local.bak not created"
+  assert_file_exists "$mnt/etc/rc.local" "$label: original /etc/rc.local still present"
+  if [[ -f "$mnt/etc/rc.local" ]]; then
+    local actual_sha
+    actual_sha="$(sha256sum "$mnt/etc/rc.local" | awk '{print $1}')"
+    assert_eq "$RCLOCAL_ORIG_SHA256" "$actual_sha" "$label: /etc/rc.local SHA256 untouched"
+  fi
+  _cb_verify_no_systemd "$mnt" "$label"
+}
+
 # ---------------------------------------------------------------------------
 # 1. Lint tests
 # ---------------------------------------------------------------------------
@@ -894,6 +907,340 @@ test_skip_autoexpand_flag() {
     log_fail "-s shrunk p2 failed e2fsck -fn"
   fi
   verify_ext4_contents "$img" 2 "skip autoexpand (-s)" "_cb_verify_no_systemd"
+}
+
+BASE_1PART_SYSTEMD_FAST_IMG=""
+
+ensure_fast_1part_systemd_template() {
+  if [[ -z "$BASE_1PART_SYSTEMD_FAST_IMG" || ! -f "$BASE_1PART_SYSTEMD_FAST_IMG" ]]; then
+    BASE_1PART_SYSTEMD_FAST_IMG="$WORKDIR/template-1part-systemd-fast.img"
+    clone_fast_1part_template "$BASE_1PART_SYSTEMD_FAST_IMG"
+    local loop mnt
+    loop="$(attach_part_loop "$BASE_1PART_SYSTEMD_FAST_IMG" 1)" || return 1
+    mnt="$(mktemp -d "$WORKDIR/fastsysmnt.XXXXXX")"
+    register_mount "$mnt"
+    mount "$loop" "$mnt" || { unmount_dir "$mnt"; detach_loop "$loop"; return 1; }
+    mkdir -p "$mnt/etc/systemd/system" "$mnt/etc/systemd/system/sysinit.target.wants" "$mnt/usr/lib/systemd"
+    printf '#!/bin/sh\nexit 0\n' > "$mnt/usr/lib/systemd/systemd"
+    chmod 755 "$mnt/usr/lib/systemd/systemd"
+    sync
+    unmount_dir "$mnt"
+    detach_loop "$loop"
+  fi
+}
+
+# Helper for issue #227 read-only rootfs shrink-time tests.
+# Args: label slug init_mode(systemd|rclocal) expect_mode(skip|enable) expected_reason fstab overlay_conf overlay_local_conf
+_run_readonly_rootfs_shrink_case() {
+  local label="$1"
+  local slug="$2"
+  local init_mode="$3"
+  local expect_mode="$4"
+  local expected_reason="$5"
+  local fstab_content="$6"
+  local overlay_conf="$7"
+  local overlay_local_conf="$8"
+
+  local img="$WORKDIR/ro-case-${slug}.img"
+  if [[ "$init_mode" == "systemd" ]]; then
+    ensure_fast_1part_systemd_template
+    cp --sparse=always "$BASE_1PART_SYSTEMD_FAST_IMG" "$img"
+  else
+    clone_fast_1part_template "$img"
+  fi
+
+  local loop mnt
+  loop="$(attach_part_loop "$img" 1)" || { log_fail "$label: failed to attach loop"; return 1; }
+  mnt="$(mktemp -d "$WORKDIR/romnt.XXXXXX")"
+  register_mount "$mnt"
+  mount "$loop" "$mnt" || { unmount_dir "$mnt"; detach_loop "$loop"; log_fail "$label: failed to mount"; return 1; }
+
+  if [[ "$init_mode" == "rclocal" ]]; then
+    printf '%s' "$RCLOCAL_ORIG_CONTENT" > "$mnt/etc/rc.local"
+    chmod 755 "$mnt/etc/rc.local"
+  fi
+  if [[ -n "$fstab_content" ]]; then
+    printf '%s' "$fstab_content" > "$mnt/etc/fstab"
+  fi
+  if [[ -n "$overlay_conf" ]]; then
+    printf '%s' "$overlay_conf" > "$mnt/etc/overlayroot.conf"
+  fi
+  if [[ -n "$overlay_local_conf" ]]; then
+    printf '%s' "$overlay_local_conf" > "$mnt/etc/overlayroot.local.conf"
+  fi
+
+  sync
+  unmount_dir "$mnt"
+  detach_loop "$loop"
+
+  local orig_size
+  orig_size="$(stat -c %s "$img")"
+
+  local out rc=0
+  out="$("$PISHRINK_SH" -n "$img" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "$label: pishrink.sh -n exits 0"
+  if (( rc != 0 )); then
+    echo "$out" >&2
+    return 1
+  fi
+
+  local new_size
+  new_size="$(stat -c %s "$img")"
+  assert_lt "$new_size" "$orig_size" "$label: image shrank cleanly"
+
+  if [[ "$expect_mode" == "skip" ]]; then
+    assert_contains "$out" "WARNING: Read-only root filesystem detected" "$label: emits read-only rootfs warning"
+    if [[ -n "$expected_reason" ]]; then
+      assert_contains "$out" "$expected_reason" "$label: warning includes reason '$expected_reason'"
+    fi
+  else
+    assert_not_contains "$out" "Read-only root filesystem detected" "$label: does not emit false-positive read-only warning"
+    assert_contains "$out" "Configured systemd auto-expand service (pishrink-expand.service)" "$label: auto-expand enabled"
+  fi
+
+  if check_ext_fs "$img" 1; then
+    log_pass "$label: shrunk p1 passes e2fsck -fn"
+  else
+    log_fail "$label: shrunk p1 failed e2fsck -fn"
+  fi
+
+  local verify_cb="_cb_verify_systemd"
+  if [[ "$expect_mode" == "skip" ]]; then
+    if [[ "$init_mode" == "rclocal" ]]; then
+      verify_cb="_cb_verify_rclocal_untouched"
+    else
+      verify_cb="_cb_verify_no_systemd"
+    fi
+  fi
+  verify_ext4_contents "$img" 1 "$label" "$verify_cb"
+}
+
+test_autoexpand_readonly_rootfs_skip() {
+  # 1. fstab / with defaults,noatime,ro (spaces, tabs, PARTUUID)
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (fstab ro + PARTUUID/tabs)" "fstab-ro" "systemd" "skip" "ro mount option in /etc/fstab" \
+    $'proc\t/proc\tproc\tdefaults\t0\t0\nPARTUUID=deadbeef-01  /boot/firmware  vfat  defaults  0  2\nPARTUUID=deadbeef-02\t/\text4\tdefaults,noatime,ro\t0\t1\n' \
+    "" ""
+
+  # 2. fstab / with defaults,rw,ro (last wins -> ro)
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (fstab rw,ro last-wins)" "fstab-rw-ro" "systemd" "skip" "ro mount option in /etc/fstab" \
+    $'UUID=1111-2222 / ext4 defaults,rw,ro 0 1\n' \
+    "" ""
+
+  # 3. fstab / with fstype overlay
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (fstab fstype overlay)" "fstab-overlay" "systemd" "skip" "overlay filesystem in /etc/fstab" \
+    $'overlay / overlay lowerdir=/lower,upperdir=/upper,workdir=/work 0 0\n' \
+    "" ""
+
+  # 4. /etc/overlayroot.conf with overlayroot="tmpfs"
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (overlayroot.conf tmpfs)" "overlayroot-conf" "systemd" "skip" "overlayroot=tmpfs in /etc/overlayroot.conf" \
+    $'PARTUUID=deadbeef-02 / ext4 defaults,noatime 0 1\n' \
+    $'# Ubuntu/Armbian overlayroot config\noverlayroot="tmpfs"\n' \
+    ""
+
+  # 5. /etc/overlayroot.local.conf overriding "disabled" -> "tmpfs"
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (overlayroot.local.conf override -> tmpfs)" "overlayroot-local-enable" "systemd" "skip" "overlayroot=tmpfs in /etc/overlayroot.local.conf" \
+    $'PARTUUID=deadbeef-02 / ext4 defaults,noatime 0 1\n' \
+    $'overlayroot="disabled"\n' \
+    $'overlayroot="tmpfs" # local override\n'
+
+  # 6. Legacy rc.local image with ro in fstab -> /etc/rc.local untouched & no .bak
+  _run_readonly_rootfs_shrink_case \
+    "RO skip (legacy rc.local + fstab ro)" "rclocal-fstab-ro" "rclocal" "skip" "ro mount option in /etc/fstab" \
+    $'/dev/mmcblk0p2 / ext4 defaults,ro 0 1\n' \
+    "" ""
+}
+
+test_autoexpand_readonly_rootfs_no_false_positives() {
+  # 1. fstab / with errors=remount-ro must NOT trigger read-only skip
+  _run_readonly_rootfs_shrink_case \
+    "RO negative (errors=remount-ro)" "neg-remount-ro" "systemd" "enable" "" \
+    $'PARTUUID=deadbeef-02 / ext4 defaults,noatime,errors=remount-ro 0 1\n' \
+    "" ""
+
+  # 2. commented ro line, ro on /boot/firmware only, and / with defaults,ro,rw (last wins -> rw)
+  _run_readonly_rootfs_shrink_case \
+    "RO negative (comment + /boot ro + ro,rw)" "neg-comment-boot-rorw" "systemd" "enable" "" \
+    $'# PARTUUID=deadbeef-02 / ext4 defaults,ro 0 1\nPARTUUID=deadbeef-01 /boot/firmware vfat defaults,ro 0 2\nPARTUUID=deadbeef-02 / ext4 defaults,ro,rw 0 1\n' \
+    "" ""
+
+  # 3. overlayroot.conf with overlayroot="" and commented # overlayroot="tmpfs"
+  _run_readonly_rootfs_shrink_case \
+    "RO negative (overlayroot empty/commented)" "neg-overlay-empty" "systemd" "enable" "" \
+    $'PARTUUID=deadbeef-02 / ext4 defaults 0 1\n' \
+    $'# overlayroot="tmpfs"\noverlayroot=""\n' \
+    ""
+
+  # 4. overlayroot.local.conf setting "disabled" overrides overlayroot.conf "tmpfs"
+  _run_readonly_rootfs_shrink_case \
+    "RO negative (overlayroot.local.conf disabled override)" "neg-overlay-local-disabled" "systemd" "enable" "" \
+    $'PARTUUID=deadbeef-02 / ext4 defaults 0 1\n' \
+    $'overlayroot="tmpfs"\n' \
+    $'overlayroot="disabled"\n'
+}
+
+test_unit_expand_script_readonly_bailout() {
+  # Regression test for issue #227 boot-time safety net:
+  # Verify extracted embedded pishrink-expand.sh bails out cleanly (exit 0)
+  # without invoking any partition/resize/cleanup tools when / is mounted
+  # read-only or on an overlay/squashfs/tmpfs filesystem, via both findmnt
+  # and /proc/mounts fallback, while allowing rw,errors=remount-ro through.
+  local unit_dir="$WORKDIR/expand-ro-unit"
+  local extracted="$unit_dir/pishrink-expand.raw.sh"
+  local run_script="$unit_dir/pishrink-expand.run.sh"
+  local lib_script="$unit_dir/pishrink-expand.lib.sh"
+  local mock_bin="$unit_dir/mock-bin"
+  local mock_sysfs="$unit_dir/sys"
+  local mock_proc="$unit_dir/proc"
+  local markers="$unit_dir/markers"
+
+  mkdir -p "$mock_bin" "$mock_sysfs/class/block" "$mock_proc" "$markers"
+
+  awk "/<<'EOFEXPAND'/{flag=1; next} /^EOFEXPAND$/{flag=0} flag" "$PISHRINK_SH" > "$extracted"
+  if [[ ! -s "$extracted" ]]; then
+    log_fail "Failed to extract embedded pishrink-expand.sh for RO bailout tests"
+    return 1
+  fi
+
+  # Runnable copy (keeps main "$@") with mocked PATH prefix and /proc,/sys paths
+  sed \
+    -e "s|^export PATH=.*|export PATH=\"${mock_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"|" \
+    -e "s|/sys/class/block|${mock_sysfs}/class/block|g" \
+    -e "s|/proc/cmdline|${mock_proc}/cmdline|g" \
+    -e "s|/proc/mounts|${mock_proc}/mounts|g" \
+    "$extracted" > "$run_script"
+  chmod 755 "$run_script"
+
+  # Library copy (main "$@" stripped) for direct check_root_readonly unit assertions
+  sed -e '/^main "\$@"$/d' "$run_script" > "$lib_script"
+
+  # Stub destructive/downstream tools to record any unexpected invocation and fail loudly
+  local tool
+  for tool in parted sfdisk growpart sgdisk partx partprobe resize2fs raspi-config systemctl blkid mountpoint; do
+    cat <<EOF > "$mock_bin/$tool"
+#!/bin/sh
+printf '%s %s\n' "$tool" "\$*" >> "$markers/tool_called"
+exit 99
+EOF
+    chmod 755 "$mock_bin/$tool"
+  done
+
+  # Controllable mock findmnt driven by MOCK_FINDMNT_FAIL, MOCK_FSTYPE, MOCK_OPTS, MOCK_SOURCE
+  cat <<'EOF' > "$mock_bin/findmnt"
+#!/bin/sh
+if [ "${MOCK_FINDMNT_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
+case "$*" in
+  *FSTYPE*)  printf '%s\n' "${MOCK_FSTYPE:-}" ;;
+  *OPTIONS*) printf '%s\n' "${MOCK_OPTS:-}" ;;
+  *SOURCE*)  printf '%s\n' "${MOCK_SOURCE:-}" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod 755 "$mock_bin/findmnt"
+
+  # Put a real-looking root= on mock cmdline to prove overlay/RO bails out BEFORE cmdline fallback
+  printf 'console=serial0,115200 root=/dev/mmcblk0p2 rootfstype=ext4 rootwait\n' > "$mock_proc/cmdline"
+
+  local out rc
+
+  # 1. findmnt: ext4 with ro,noatime -> exit 0, logs skip, zero tools called
+  rm -f "$markers/tool_called"
+  : > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=0 MOCK_FSTYPE="ext4" MOCK_OPTS="ro,noatime" bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (findmnt ro,noatime): main() exits 0"
+  assert_contains "$out" "skipping auto-expand" "RO bailout (findmnt ro,noatime): logs skip message"
+  assert_contains "$out" "read-only" "RO bailout (findmnt ro,noatime): logs read-only reason"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (findmnt ro,noatime): invoked zero downstream tools"
+
+  # 2. /proc/mounts fallback: ext4 with ro,noatime -> exit 0, logs skip, zero tools called
+  rm -f "$markers/tool_called"
+  printf 'rootfs / rootfs rw 0 0\n/dev/mmcblk0p2 / ext4 ro,noatime 0 0\n' > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=1 bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (/proc/mounts ro,noatime): main() exits 0"
+  assert_contains "$out" "skipping auto-expand" "RO bailout (/proc/mounts ro,noatime): logs skip message"
+  assert_contains "$out" "read-only" "RO bailout (/proc/mounts ro,noatime): logs read-only reason"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (/proc/mounts ro,noatime): invoked zero downstream tools"
+
+  # 3. findmnt: overlay with rw options + root= in cmdline -> exit 0, zero tools called
+  rm -f "$markers/tool_called"
+  : > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=0 MOCK_FSTYPE="overlay" MOCK_OPTS="rw,relatime,lowerdir=/lower,upperdir=/upper" bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (findmnt overlay rw): main() exits 0"
+  assert_contains "$out" "as overlay" "RO bailout (findmnt overlay rw): logs overlay reason"
+  assert_contains "$out" "skipping auto-expand" "RO bailout (findmnt overlay rw): logs skip message"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (findmnt overlay rw): invoked zero downstream tools"
+
+  # 4. /proc/mounts fallback: overlayfs with rw options + root= in cmdline -> exit 0, zero tools called
+  rm -f "$markers/tool_called"
+  printf 'rootfs / rootfs rw 0 0\noverlayroot / overlayfs rw,relatime 0 0\n' > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=1 bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (/proc/mounts overlayfs rw): main() exits 0"
+  assert_contains "$out" "as overlayfs" "RO bailout (/proc/mounts overlayfs rw): logs overlayfs reason"
+  assert_contains "$out" "skipping auto-expand" "RO bailout (/proc/mounts overlayfs rw): logs skip message"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (/proc/mounts overlayfs rw): invoked zero downstream tools"
+
+  # 5. findmnt: squashfs -> exit 0, zero tools called
+  rm -f "$markers/tool_called"
+  : > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=0 MOCK_FSTYPE="squashfs" MOCK_OPTS="ro,relatime" bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (findmnt squashfs): main() exits 0"
+  assert_contains "$out" "as squashfs" "RO bailout (findmnt squashfs): logs squashfs reason"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (findmnt squashfs): invoked zero downstream tools"
+
+  # 6. /proc/mounts fallback: tmpfs -> exit 0, zero tools called
+  rm -f "$markers/tool_called"
+  printf 'rootfs / rootfs rw 0 0\ntmpfs / tmpfs rw,relatime 0 0\n' > "$mock_proc/mounts"
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=1 bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "0" "$rc" "RO bailout (/proc/mounts tmpfs): main() exits 0"
+  assert_contains "$out" "as tmpfs" "RO bailout (/proc/mounts tmpfs): logs tmpfs reason"
+  assert_file_not_exists "$markers/tool_called" "RO bailout (/proc/mounts tmpfs): invoked zero downstream tools"
+
+  # 7. findmnt: ext4 with rw,relatime,errors=remount-ro -> passes guard (not RO)
+  rm -f "$markers/tool_called"
+  : > "$mock_proc/mounts"
+  : > "$mock_proc/cmdline"
+  rc=0
+  (
+    # shellcheck disable=SC1090
+    source "$lib_script"
+    MOCK_FINDMNT_FAIL=0 MOCK_FSTYPE="ext4" MOCK_OPTS="rw,relatime,errors=remount-ro" check_root_readonly >/dev/null
+  ) || rc=$?
+  assert_eq "1" "$rc" "RO guard (findmnt rw,errors=remount-ro): check_root_readonly returns 1 (writable)"
+
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=0 MOCK_FSTYPE="ext4" MOCK_OPTS="rw,relatime,errors=remount-ro" MOCK_SOURCE="/dev/nonexistent-pishrink-test" bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "1" "$rc" "RO guard (findmnt rw,errors=remount-ro): main() proceeds past guard to resolve_root_device"
+  assert_not_contains "$out" "skipping auto-expand" "RO guard (findmnt rw,errors=remount-ro): did not bail out as RO"
+  assert_contains "$out" "Failed to resolve root disk/partition" "RO guard (findmnt rw,errors=remount-ro): reached resolve_root_device"
+
+  # 8. /proc/mounts fallback: ext4 with rw,relatime,errors=remount-ro -> passes guard (not RO)
+  rm -f "$markers/tool_called"
+  printf 'rootfs / rootfs rw 0 0\n/dev/nonexistent-pishrink-test / ext4 rw,relatime,errors=remount-ro 0 0\n' > "$mock_proc/mounts"
+  rc=0
+  (
+    # shellcheck disable=SC1090
+    source "$lib_script"
+    MOCK_FINDMNT_FAIL=1 check_root_readonly >/dev/null
+  ) || rc=$?
+  assert_eq "1" "$rc" "RO guard (/proc/mounts rw,errors=remount-ro): check_root_readonly returns 1 (writable)"
+
+  rc=0
+  out="$(MOCK_FINDMNT_FAIL=1 bash "$run_script" 2>&1)" || rc=$?
+  assert_eq "1" "$rc" "RO guard (/proc/mounts rw,errors=remount-ro): main() proceeds past guard to resolve_root_device"
+  assert_not_contains "$out" "skipping auto-expand" "RO guard (/proc/mounts rw,errors=remount-ro): did not bail out as RO"
+  assert_contains "$out" "Failed to resolve root disk/partition" "RO guard (/proc/mounts rw,errors=remount-ro): reached resolve_root_device"
 }
 
 test_unit_embedded_expand_functions() {
@@ -2198,6 +2545,9 @@ main() {
   run_test "Auto-expand: false-positive systemd dirs without binary fall back to rc.local" test_autoexpand_false_positive_systemd_dirs
   run_test "Auto-expand: minimal /etc without systemd or rc.local (issue #343)" test_autoexpand_minimal_etc
   run_test "Auto-expand: -s skip flag leaves systemd untouched" test_skip_autoexpand_flag
+  run_test "Auto-expand: read-only & overlayroot images skip auto-expand (issue #227)" test_autoexpand_readonly_rootfs_skip
+  run_test "Auto-expand: rw/remount-ro/disabled overlayroot still enable auto-expand (issue #227)" test_autoexpand_readonly_rootfs_no_false_positives
+  run_test "Auto-expand unit: pishrink-expand.sh RO/overlay boot-time bailout (issue #227)" test_unit_expand_script_readonly_bailout
   run_test "Auto-expand unit: pishrink-expand.sh helpers (is_gpt_disk, cmdline_tokens, notify_kernel)" test_unit_embedded_expand_functions
 
   # 6. Compression & utility flags
